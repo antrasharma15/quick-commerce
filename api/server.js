@@ -1,11 +1,20 @@
+
 const express = require("express");
 
 const { connectRedis } = require("../config/redis");
 const { testDatabaseConnection } = require("../config/db");
+const { connectRabbitMQ, publishOrder } = require("../config/rabbitmq");
+
+const productRoutes = require("./productRoutes");
 
 const app = express();
-
 const PORT = 3001;
+
+// Middleware
+app.use(express.json());
+
+// Product routes
+app.use("/products", productRoutes);
 
 // Health check endpoint
 app.get("/health", (req, res) => {
@@ -15,15 +24,45 @@ app.get("/health", (req, res) => {
     });
 });
 
+// Test order publishing endpoint
+app.post("/test-order", (req, res) => {
+    try {
+        const order = {
+            orderId: "ORD101",
+            userId: "USER101",
+            storeId: "store101",
+            product: "Milk",
+            quantity: 2,
+            status: "PENDING"
+        };
+
+        publishOrder(order);
+
+        res.status(202).json({
+            message: "Order sent to RabbitMQ successfully",
+            order: order
+        });
+
+    } catch (error) {
+        console.error("Order publishing failed:", error);
+
+        res.status(500).json({
+            error: "Failed to publish order"
+        });
+    }
+});
+
 // Start the server
 async function startServer() {
     try {
         await connectRedis();
         await testDatabaseConnection();
+        await connectRabbitMQ();
 
         app.listen(PORT, () => {
             console.log(`Server running on port ${PORT}`);
         });
+
     } catch (error) {
         console.error("Failed to start server:", error);
         process.exit(1);
