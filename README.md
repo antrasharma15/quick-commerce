@@ -1,6 +1,6 @@
 # Hyperlocal Quick-Commerce & Real-Time Delivery Engine
 
-![Node.js](https://img.shields.io/badge/Node.js-Express.js-339933?style=flat-square&logo=node.js&logoColor=white)
+![Node.js](https://img.shields.io/badge/Node.js-Express.js-339933?style=flat-square&logo=nodedotjs&logoColor=white)
 ![Redis](https://img.shields.io/badge/Redis-7--Alpine-DC382D?style=flat-square&logo=redis&logoColor=white)
 ![RabbitMQ](https://img.shields.io/badge/RabbitMQ-3--Management-FF6600?style=flat-square&logo=rabbitmq&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15--Alpine-4169E1?style=flat-square&logo=postgresql&logoColor=white)
