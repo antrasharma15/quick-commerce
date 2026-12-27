@@ -10,7 +10,8 @@ async function connectRabbitMQ() {
             "amqp://qc_user:qc_dev_password@localhost:5672"
         );
 
-        channel = await connection.createChannel();
+        // Create a publisher confirm channel
+        channel = await connection.createConfirmChannel();
 
         // Main order exchange
         await channel.assertExchange("orders_exchange", "topic", {
@@ -22,19 +23,18 @@ async function connectRabbitMQ() {
             durable: true
         });
 
-        // Dead Letter Queue
+        // Final Dead Letter Queue
         await channel.assertQueue("order_dlq", {
             durable: true
         });
 
-        // Bind DLQ to Dead Letter Exchange
         await channel.bindQueue(
             "order_dlq",
             "orders_dlx",
             "order.failed"
         );
 
-        // Main order queue with DLX configuration
+        // Main order queue
         await channel.assertQueue("order_queue", {
             durable: true,
             arguments: {
@@ -43,16 +43,39 @@ async function connectRabbitMQ() {
             }
         });
 
-        // Bind main queue to main exchange
         await channel.bindQueue(
             "order_queue",
             "orders_exchange",
             "order.created"
         );
 
+        // Retry exchange
+        await channel.assertExchange(
+            "orders_retry_exchange",
+            "direct",
+            { durable: true }
+        );
+
+        // Retry queue with 60-second TTL
+        await channel.assertQueue("order_retry_queue", {
+            durable: true,
+            arguments: {
+                "x-message-ttl": 60000,
+                "x-dead-letter-exchange": "orders_exchange",
+                "x-dead-letter-routing-key": "order.created"
+            }
+        });
+
+        await channel.bindQueue(
+            "order_retry_queue",
+            "orders_retry_exchange",
+            "order.retry"
+        );
+
         console.log("Connected to RabbitMQ successfully");
         console.log("Main order queue is ready");
         console.log("Dead Letter Queue is configured");
+        console.log("Retry queue is configured with 60-second TTL");
 
     } catch (error) {
         console.error("RabbitMQ connection error:", error);
