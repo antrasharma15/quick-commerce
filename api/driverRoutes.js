@@ -96,4 +96,144 @@ router.post("/:driverId/status", async (req, res) => {
     }
 });
 
+
+// GET /drivers/available?lat=12.9716&lng=77.5946
+router.get("/available", async (req, res) => {
+    try {
+        const lat = Number(req.query.lat);
+        const lng = Number(req.query.lng);
+
+        // Validate coordinates
+        if (
+            req.query.lat === undefined ||
+            req.query.lng === undefined ||
+            !Number.isFinite(lat) ||
+            !Number.isFinite(lng) ||
+            lat < -90 ||
+            lat > 90 ||
+            lng < -180 ||
+            lng > 180
+        ) {
+            return res.status(400).json({
+                error: "Valid latitude and longitude are required"
+            });
+        }
+
+        // Find nearby drivers within 3 km
+        const nearbyDrivers = await redisClient.geoSearchWith(
+            "qc:drivers",
+            {
+                longitude: lng,
+                latitude: lat
+            },
+            {
+                radius: 3,
+                unit: "km"
+            },
+            ["WITHDIST"],
+            "ASC"
+        );
+
+        // Check the availability of each nearby driver
+        const availableDrivers = [];
+
+        for (const driver of nearbyDrivers) {
+            const statusKey = `driver:status:${driver.member}`;
+
+            const status = await redisClient.get(statusKey);
+
+            if (status === "AVAILABLE") {
+                availableDrivers.push({
+                    driverId: driver.member,
+                    distance: Number(driver.distance),
+                    status: status
+                });
+            }
+        }
+
+        res.status(200).json({
+            count: availableDrivers.length,
+            searchRadius: "3 km",
+            drivers: availableDrivers
+        });
+
+    } catch (error) {
+        console.error("Available driver search failed:", error);
+
+        res.status(500).json({
+            error: "Failed to find available drivers"
+        });
+    }
+});
+
+
+// POST /drivers/:driverId/assign
+router.post("/:driverId/assign", async (req, res) => {
+    try {
+        const { driverId } = req.params;
+        const { orderId } = req.body;
+
+        // Validate order ID
+        if (
+            typeof orderId !== "string" ||
+            orderId.trim() === ""
+        ) {
+            return res.status(400).json({
+                error: "A valid orderId is required"
+            });
+        }
+
+        // Check whether the driver is available
+        const statusKey = `driver:status:${driverId}`;
+        const status = await redisClient.get(statusKey);
+
+        if (status !== "AVAILABLE") {
+            return res.status(409).json({
+                error: "Driver is not available",
+                driverId: driverId
+            });
+        }
+
+        // Try to reserve the driver atomically
+        const assignmentKey = `driver:assignment:${driverId}`;
+
+        const reservation = await redisClient.set(
+            assignmentKey,
+            orderId,
+            {
+                NX: true,
+                EX: 300
+            }
+        );
+
+        // Another order may have reserved the driver already
+        if (reservation !== "OK") {
+            return res.status(409).json({
+                error: "Driver has already been reserved",
+                driverId: driverId
+            });
+        }
+
+        // Mark the driver as busy
+        await redisClient.set(statusKey, "BUSY");
+
+        res.status(200).json({
+            message: "Driver reserved successfully",
+            driverId: driverId,
+            orderId: orderId,
+            status: "BUSY",
+            reservationExpiresIn: "300 seconds"
+        });
+
+    } catch (error) {
+        console.error("Driver assignment failed:", error);
+
+        res.status(500).json({
+            error: "Failed to assign driver"
+        });
+    }
+});
+
+
+
 module.exports = router;
