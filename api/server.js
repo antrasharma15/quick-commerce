@@ -35,12 +35,14 @@ app.get("/health", (req, res) => {
 app.post("/test-order", (req, res) => {
     try {
         const order = {
-            orderId: "ORD_DISPATCH_001",
+            orderId: "ORD_DISPATCH_002",
             userId: "USER101",
             storeId: "store101",
             product: "Milk",
             quantity: 2,
-            status: "PENDING"
+            status: "PENDING",
+            deliveryLat: 12.9716,
+            deliveryLng: 77.5946
         };
 
         publishOrder(order);

@@ -51,7 +51,13 @@ async function processOrder(order) {
         !order.storeId ||
         !order.product ||
         !Number.isInteger(order.quantity) ||
-        order.quantity <= 0
+        order.quantity <= 0 ||
+        !Number.isFinite(order.deliveryLat) ||
+        !Number.isFinite(order.deliveryLng) ||
+        order.deliveryLat < -90 ||
+        order.deliveryLat > 90 ||
+        order.deliveryLng < -180 ||
+        order.deliveryLng > 180
     ) {
         throw permanentError("Invalid order data");
     }
@@ -97,15 +103,26 @@ async function processOrder(order) {
 
         await client.query(
             `INSERT INTO orders
-             (order_id, user_id, store_id, product_id, quantity, status)
-             VALUES ($1, $2, $3, $4, $5, $6)`,
+     (
+        order_id,
+        user_id,
+        store_id,
+        product_id,
+        quantity,
+        status,
+        delivery_lat,
+        delivery_lng
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
             [
                 order.orderId,
                 order.userId,
                 order.storeId,
                 productId,
                 order.quantity,
-                "CONFIRMED"
+                "CONFIRMED",
+                order.deliveryLat,
+                order.deliveryLng
             ]
         );
 
