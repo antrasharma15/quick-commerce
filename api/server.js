@@ -6,6 +6,10 @@ const { testDatabaseConnection } = require("../config/db");
 const { connectRabbitMQ, publishOrder } = require("../config/rabbitmq");
 
 const productRoutes = require("./productRoutes");
+const storeRoutes = require("./storeRoutes");
+const driverRoutes = require("./driverRoutes");
+
+// app.use("/stores", storeRoutes);
 
 const app = express();
 const PORT = 3001;
@@ -15,6 +19,9 @@ app.use(express.json());
 
 // Product routes
 app.use("/products", productRoutes);
+app.use("/stores", storeRoutes);
+app.use("/drivers", driverRoutes);
+
 
 // Health check endpoint
 app.get("/health", (req, res) => {
