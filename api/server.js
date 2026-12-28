@@ -35,7 +35,7 @@ app.get("/health", (req, res) => {
 app.post("/test-order", (req, res) => {
     try {
         const order = {
-            orderId: "ORD101",
+            orderId: "ORD_DISPATCH_001",
             userId: "USER101",
             storeId: "store101",
             product: "Milk",

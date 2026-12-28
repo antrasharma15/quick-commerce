@@ -66,6 +66,30 @@ async function connectRabbitMQ() {
             }
         });
 
+
+        // Dispatch exchange
+        await channel.assertExchange(
+            "dispatch_exchange",
+            "direct",
+            { durable: true }
+        );
+
+        // Dispatch queue
+        await channel.assertQueue("dispatch_queue", {
+            durable: true
+        });
+
+        // Bind dispatch queue to confirmed orders
+        await channel.bindQueue(
+            "dispatch_queue",
+            "dispatch_exchange",
+            "order.confirmed"
+        );
+
+        console.log("Dispatch exchange is ready");
+        console.log("Dispatch queue is ready");
+
+
         await channel.bindQueue(
             "order_retry_queue",
             "orders_retry_exchange",
@@ -100,8 +124,33 @@ function publishOrder(order) {
     console.log("Order published to RabbitMQ:", order.orderId);
 }
 
+async function publishConfirmedOrder(order) {
+    if (!channel) {
+        throw new Error("RabbitMQ channel is not initialized");
+    }
+
+    const message = Buffer.from(JSON.stringify(order));
+
+    channel.publish(
+        "dispatch_exchange",
+        "order.confirmed",
+        message,
+        { persistent: true }
+    );
+
+    await channel.waitForConfirms();
+
+    console.log(
+        "Confirmed order published for dispatch:",
+        order.orderId
+    );
+}
+
+
+
 module.exports = {
     connectRabbitMQ,
     publishOrder,
+    publishConfirmedOrder,
     getChannel: () => channel
 };
