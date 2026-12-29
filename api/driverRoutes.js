@@ -1,7 +1,7 @@
 
 const express = require("express");
 const router = express.Router();
-
+const { pool } = require("../config/db");
 const { redisClient } = require("../config/redis");
 
 // GET /drivers/nearby?lat=12.9716&lng=77.5946
@@ -233,6 +233,86 @@ router.post("/:driverId/assign", async (req, res) => {
         });
     }
 });
+
+
+// ==========================================
+// COMPLETE A DELIVERY
+// ==========================================
+
+router.post("/:driverId/complete/:orderId", async (req, res) => {
+    const { driverId, orderId } = req.params;
+
+    const client = await pool.connect();
+
+    try {
+        await client.query("BEGIN");
+
+        // Complete only an order assigned to this driver.
+        const result = await client.query(
+            `UPDATE orders
+             SET dispatch_status = 'COMPLETED',
+                 completed_at = CURRENT_TIMESTAMP
+             WHERE order_id = $1
+             AND assigned_driver_id = $2
+             AND dispatch_status = 'ASSIGNED'
+             RETURNING order_id`,
+            [orderId, driverId]
+        );
+
+        if (result.rowCount === 0) {
+            await client.query("ROLLBACK");
+
+            return res.status(404).json({
+                success: false,
+                message: "No active assignment found for this driver and order"
+            });
+        }
+
+        // Check whether this driver has another active assignment.
+        const activeOrders = await client.query(
+            `SELECT COUNT(*) AS count
+             FROM orders
+             WHERE assigned_driver_id = $1
+             AND dispatch_status = 'ASSIGNED'`,
+            [driverId]
+        );
+
+        await client.query("COMMIT");
+
+        // Keep the driver BUSY if another active order exists.
+        const newStatus =
+            Number(activeOrders.rows[0].count) > 0
+                ? "BUSY"
+                : "AVAILABLE";
+
+        await redisClient.set(
+            `driver:status:${driverId}`,
+            newStatus
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "Delivery completed successfully",
+            orderId,
+            driverId,
+            driverStatus: newStatus
+        });
+
+    } catch (error) {
+        await client.query("ROLLBACK");
+
+        console.error("Delivery completion error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not complete delivery"
+        });
+
+    } finally {
+        client.release();
+    }
+});
+
 
 
 

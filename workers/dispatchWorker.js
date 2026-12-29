@@ -11,11 +11,34 @@ const {
     getChannel
 } = require("../config/rabbitmq");
 
+// ==========================================
+// CONFIGURATION
+// ==========================================
+
 const QUEUE_NAME = "dispatch_queue";
 const SEARCH_RADIUS_KM = 3;
 const RESERVATION_TTL_SECONDS = 300;
 
-// Find nearby drivers using Redis GEO
+const RETRY_EXCHANGE = "dispatch_retry_exchange";
+const RETRY_ROUTING_KEY = "dispatch.retry";
+
+const DLX_EXCHANGE = "dispatch_dlx";
+const DLQ_ROUTING_KEY = "dispatch.failed";
+
+const MAX_RETRIES = 3;
+
+// Permanent errors should go directly to the DLQ.
+class PermanentDispatchError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "PermanentDispatchError";
+    }
+}
+
+// ==========================================
+// FIND NEARBY DRIVERS USING REDIS GEO
+// ==========================================
+
 async function findNearbyDrivers(lat, lng) {
     return await redisClient.geoSearchWith(
         "qc:drivers",
@@ -32,8 +55,10 @@ async function findNearbyDrivers(lat, lng) {
     );
 }
 
-// Release a reservation only if it belongs to this order.
-// This prevents one order from deleting another order's reservation.
+// ==========================================
+// RELEASE DRIVER RESERVATION SAFELY
+// ==========================================
+
 async function releaseDriverReservation(driverId, orderId) {
     const assignmentKey = `driver:assignment:${driverId}`;
     const statusKey = `driver:status:${driverId}`;
@@ -53,7 +78,10 @@ async function releaseDriverReservation(driverId, orderId) {
     });
 }
 
-// Reserve one available driver
+// ==========================================
+// RESERVE ONE AVAILABLE DRIVER
+// ==========================================
+
 async function reserveDriver(driver, orderId) {
     const driverId = driver.member;
 
@@ -66,7 +94,6 @@ async function reserveDriver(driver, orderId) {
         return false;
     }
 
-    // Atomic reservation attempt
     const reservation = await redisClient.set(
         assignmentKey,
         orderId,
@@ -81,9 +108,7 @@ async function reserveDriver(driver, orderId) {
     }
 
     try {
-        // Mark the reserved driver as busy
         await redisClient.set(statusKey, "BUSY");
-
         return true;
 
     } catch (error) {
@@ -92,7 +117,10 @@ async function reserveDriver(driver, orderId) {
     }
 }
 
-// Assign an order to a driver in PostgreSQL
+// ==========================================
+// SAVE DRIVER ASSIGNMENT IN POSTGRESQL
+// ==========================================
+
 async function saveDriverAssignment(orderId, driverId) {
     const result = await pool.query(
         `UPDATE orders
@@ -106,8 +134,54 @@ async function saveDriverAssignment(orderId, driverId) {
 
     return result.rowCount > 0;
 }
+// Restore driver statuses from PostgreSQL after Redis restart
 
-// Process one confirmed order
+
+async function restoreDriverStatuses() {
+    console.log("Starting driver status recovery...");
+
+    // Get all registered drivers from Redis GEO.
+    const drivers = await redisClient.zRange(
+        "qc:drivers",
+        0,
+        -1
+    );
+
+    // Find drivers with active assignments in PostgreSQL.
+    const result = await pool.query(
+        `SELECT DISTINCT assigned_driver_id
+         FROM orders
+         WHERE dispatch_status = 'ASSIGNED'
+         AND assigned_driver_id IS NOT NULL`
+    );
+
+    const busyDrivers = new Set(
+        result.rows.map(row => row.assigned_driver_id)
+    );
+
+    // Restore every registered driver's status.
+    for (const driverId of drivers) {
+        const status = busyDrivers.has(driverId)
+            ? "BUSY"
+            : "AVAILABLE";
+
+        await redisClient.set(
+            `driver:status:${driverId}`,
+            status
+        );
+
+        console.log(
+            `Restored status: ${driverId} -> ${status}`
+        );
+    }
+
+    console.log("Driver status recovery completed.");
+}
+
+// ==========================================
+// PROCESS ONE CONFIRMED ORDER
+// ==========================================
+
 async function processDispatch(order) {
     if (
         !order.orderId ||
@@ -118,10 +192,12 @@ async function processDispatch(order) {
         order.deliveryLng < -180 ||
         order.deliveryLng > 180
     ) {
-        throw new Error("Invalid dispatch order data");
+        throw new PermanentDispatchError(
+            "Invalid dispatch order data"
+        );
     }
 
-    // Check whether this order already has a driver
+    // Check whether the order exists and is already assigned.
     const existingOrder = await pool.query(
         `SELECT assigned_driver_id
          FROM orders
@@ -130,17 +206,17 @@ async function processDispatch(order) {
     );
 
     if (existingOrder.rowCount === 0) {
-        throw new Error("Confirmed order not found in PostgreSQL");
+        throw new PermanentDispatchError(
+            "Confirmed order not found in PostgreSQL"
+        );
     }
 
     if (existingOrder.rows[0].assigned_driver_id) {
-        console.log(
-            `Order already assigned: ${order.orderId}`
-        );
+        console.log(`Order already assigned: ${order.orderId}`);
         return;
     }
 
-    // Find nearby drivers
+    // Find nearby drivers.
     const nearbyDrivers = await findNearbyDrivers(
         order.deliveryLat,
         order.deliveryLng
@@ -150,7 +226,7 @@ async function processDispatch(order) {
         `Found ${nearbyDrivers.length} nearby drivers for ${order.orderId}`
     );
 
-    // Try drivers from nearest to farthest
+    // Try drivers from nearest to farthest.
     for (const driver of nearbyDrivers) {
         const driverId = driver.member;
 
@@ -199,22 +275,66 @@ async function processDispatch(order) {
         }
     }
 
-    // No driver could be reserved
     throw new Error("No available driver could be reserved");
 }
 
-// Start dispatch worker
+// ==========================================
+// PUBLISH FAILED MESSAGE TO RETRY OR DLQ
+// ==========================================
+
+async function publishFailureMessage(
+    channel,
+    order,
+    retryCount,
+    error,
+    destination
+) {
+    const isRetry = destination === "retry";
+
+    const exchange = isRetry
+        ? RETRY_EXCHANGE
+        : DLX_EXCHANGE;
+
+    const routingKey = isRetry
+        ? RETRY_ROUTING_KEY
+        : DLQ_ROUTING_KEY;
+
+    const message = Buffer.from(JSON.stringify(order));
+
+    channel.publish(
+        exchange,
+        routingKey,
+        message,
+        {
+            persistent: true,
+            headers: {
+                "x-dispatch-retry-count": retryCount,
+                "x-dispatch-error": error.message
+            }
+        }
+    );
+
+    // Wait until RabbitMQ confirms the published message.
+    await channel.waitForConfirms();
+}
+
+// ==========================================
+// START DISPATCH WORKER
+// ==========================================
+
 async function startDispatchWorker() {
     try {
         await connectRedis();
         await connectRabbitMQ();
 
+        await restoreDriverStatuses();
         const channel = getChannel();
 
         await channel.prefetch(1);
 
         console.log("Dispatch Worker started...");
         console.log(`Waiting for messages in ${QUEUE_NAME}`);
+        console.log(`Maximum dispatch retries: ${MAX_RETRIES}`);
 
         await channel.consume(
             QUEUE_NAME,
@@ -222,8 +342,15 @@ async function startDispatchWorker() {
                 if (message === null) return;
 
                 let order;
+                let retryCount = 0;
 
                 try {
+                    const headers = message.properties.headers || {};
+
+                    retryCount = Number(
+                        headers["x-dispatch-retry-count"] || 0
+                    );
+
                     order = JSON.parse(
                         message.content.toString()
                     );
@@ -247,16 +374,81 @@ async function startDispatchWorker() {
                         error.message
                     );
 
-                    // Requeue for now. A dedicated delayed retry
-                    // and dead-letter topology will be added next.
-                    channel.nack(message, false, true);
+                    // Invalid JSON is a permanent message error.
+                    const isPermanent =
+                        error instanceof PermanentDispatchError ||
+                        error instanceof SyntaxError;
+
+                    const shouldRetry =
+                        !isPermanent &&
+                        retryCount < MAX_RETRIES;
+
+                    try {
+                        if (shouldRetry) {
+                            const nextRetry = retryCount + 1;
+
+                            console.log(
+                                `Scheduling dispatch retry ${nextRetry}/${MAX_RETRIES}`
+                            );
+
+                            await publishFailureMessage(
+                                channel,
+                                order,
+                                nextRetry,
+                                error,
+                                "retry"
+                            );
+
+                            console.log(
+                                "Dispatch retry message published"
+                            );
+
+                        } else {
+                            console.log(
+                                isPermanent
+                                    ? "Permanent error. Sending to Dispatch DLQ."
+                                    : "Maximum retries reached. Sending to Dispatch DLQ."
+                            );
+
+                            await publishFailureMessage(
+                                channel,
+                                order || {
+                                    invalidMessage:
+                                        message.content.toString()
+                                },
+                                retryCount,
+                                error,
+                                "dlq"
+                            );
+
+                            console.log(
+                                "Message published to Dispatch DLQ"
+                            );
+                        }
+
+                        // Acknowledge original only after publication succeeds.
+                        channel.ack(message);
+
+                    } catch (publishError) {
+                        console.error(
+                            "Could not publish failure message:",
+                            publishError.message
+                        );
+
+                        // Leave the original unacknowledged.
+                        // RabbitMQ can redeliver it if the channel closes.
+                    }
                 }
             },
             { noAck: false }
         );
 
     } catch (error) {
-        console.error("Dispatch worker startup failed:", error);
+        console.error(
+            "Dispatch worker startup failed:",
+            error
+        );
+
         process.exit(1);
     }
 }
