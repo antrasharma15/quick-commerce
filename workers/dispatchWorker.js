@@ -72,15 +72,32 @@ async function releaseDriverReservation(driverId, orderId) {
         return 0
     `;
 
-    return await redisClient.eval(script, {
+    const released = await redisClient.eval(script, {
         keys: [assignmentKey, statusKey],
         arguments: [orderId]
     });
+
+    // Only release the PostgreSQL status if this order
+    // actually owned the Redis reservation.
+    if (Number(released) === 1) {
+        await pool.query(
+            `UPDATE drivers
+             SET status = 'AVAILABLE',
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE driver_id = $1
+             AND status = 'BUSY'`,
+            [driverId]
+        );
+    }
+
+    return released;
 }
+
 
 // ==========================================
 // RESERVE ONE AVAILABLE DRIVER
 // ==========================================
+
 
 async function reserveDriver(driver, orderId) {
     const driverId = driver.member;
@@ -88,12 +105,14 @@ async function reserveDriver(driver, orderId) {
     const statusKey = `driver:status:${driverId}`;
     const assignmentKey = `driver:assignment:${driverId}`;
 
+    // Check Redis availability first.
     const status = await redisClient.get(statusKey);
 
     if (status !== "AVAILABLE") {
         return false;
     }
 
+    // Reserve the driver atomically in Redis.
     const reservation = await redisClient.set(
         assignmentKey,
         orderId,
@@ -108,7 +127,26 @@ async function reserveDriver(driver, orderId) {
     }
 
     try {
+        // Update permanent status in PostgreSQL.
+        const result = await pool.query(
+            `UPDATE drivers
+             SET status = 'BUSY',
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE driver_id = $1
+             AND status = 'AVAILABLE'
+             RETURNING driver_id`,
+            [driverId]
+        );
+
+        // PostgreSQL did not allow the reservation.
+        if (result.rowCount === 0) {
+            await releaseDriverReservation(driverId, orderId);
+            return false;
+        }
+
+        // Synchronize Redis after PostgreSQL succeeds.
         await redisClient.set(statusKey, "BUSY");
+
         return true;
 
     } catch (error) {
@@ -116,6 +154,7 @@ async function reserveDriver(driver, orderId) {
         throw error;
     }
 }
+
 
 // ==========================================
 // SAVE DRIVER ASSIGNMENT IN POSTGRESQL
@@ -136,47 +175,31 @@ async function saveDriverAssignment(orderId, driverId) {
 }
 // Restore driver statuses from PostgreSQL after Redis restart
 
-
 async function restoreDriverStatuses() {
     console.log("Starting driver status recovery...");
 
-    // Get all registered drivers from Redis GEO.
-    const drivers = await redisClient.zRange(
-        "qc:drivers",
-        0,
-        -1
-    );
-
-    // Find drivers with active assignments in PostgreSQL.
+    // Read permanent driver statuses from PostgreSQL.
     const result = await pool.query(
-        `SELECT DISTINCT assigned_driver_id
-         FROM orders
-         WHERE dispatch_status = 'ASSIGNED'
-         AND assigned_driver_id IS NOT NULL`
+        `SELECT driver_id, status
+         FROM drivers`
     );
 
-    const busyDrivers = new Set(
-        result.rows.map(row => row.assigned_driver_id)
-    );
-
-    // Restore every registered driver's status.
-    for (const driverId of drivers) {
-        const status = busyDrivers.has(driverId)
-            ? "BUSY"
-            : "AVAILABLE";
-
+    // Restore each driver's status in Redis.
+    for (const row of result.rows) {
         await redisClient.set(
-            `driver:status:${driverId}`,
-            status
+            `driver:status:${row.driver_id}`,
+            row.status
         );
 
         console.log(
-            `Restored status: ${driverId} -> ${status}`
+            `Restored status: ${row.driver_id} -> ${row.status}`
         );
     }
 
     console.log("Driver status recovery completed.");
 }
+
+
 
 // ==========================================
 // PROCESS ONE CONFIRMED ORDER

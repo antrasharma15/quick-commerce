@@ -60,38 +60,61 @@ router.get("/nearby", async (req, res) => {
 });
 
 // POST /drivers/:driverId/status
+
 router.post("/:driverId/status", async (req, res) => {
+    const { driverId } = req.params;
+    const { status } = req.body;
+
+    const allowedStatuses = [
+        "AVAILABLE",
+        "BUSY",
+        "OFFLINE"
+    ];
+
+    if (!allowedStatuses.includes(status)) {
+        return res.status(400).json({
+            success: false,
+            message: "Invalid driver status"
+        });
+    }
+
     try {
-        const { driverId } = req.params;
-        const { status } = req.body;
+        // Save the permanent status in PostgreSQL first.
+        const result = await pool.query(
+            `UPDATE drivers
+             SET status = $1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE driver_id = $2
+             RETURNING driver_id, status`,
+            [status, driverId]
+        );
 
-        const allowedStatuses = [
-            "AVAILABLE",
-            "BUSY",
-            "OFFLINE"
-        ];
-
-        if (!allowedStatuses.includes(status)) {
-            return res.status(400).json({
-                error: "Invalid driver status"
+        if (result.rowCount === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Driver not found"
             });
         }
 
-        const statusKey = `driver:status:${driverId}`;
-
-        await redisClient.set(statusKey, status);
-
-        res.status(200).json({
-            message: "Driver status updated successfully",
-            driverId,
+        // Update Redis only after PostgreSQL succeeds.
+        await redisClient.set(
+            `driver:status:${driverId}`,
             status
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "Driver status updated successfully",
+            driverId: result.rows[0].driver_id,
+            status: result.rows[0].status
         });
 
     } catch (error) {
         console.error("Driver status update failed:", error);
 
-        res.status(500).json({
-            error: "Failed to update driver status"
+        return res.status(500).json({
+            success: false,
+            message: "Could not update driver status"
         });
     }
 });
