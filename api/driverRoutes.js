@@ -270,7 +270,7 @@ router.post("/:driverId/complete/:orderId", async (req, res) => {
     try {
         await client.query("BEGIN");
 
-        // Complete only an order assigned to this driver.
+        // Complete the order assigned to this driver.
         const result = await client.query(
             `UPDATE orders
              SET dispatch_status = 'COMPLETED',
@@ -287,11 +287,11 @@ router.post("/:driverId/complete/:orderId", async (req, res) => {
 
             return res.status(404).json({
                 success: false,
-                message: "No active assignment found for this driver and order"
+                message: "No active assignment found"
             });
         }
 
-        // Check whether this driver has another active assignment.
+        // Check for other active orders.
         const activeOrders = await client.query(
             `SELECT COUNT(*) AS count
              FROM orders
@@ -300,14 +300,42 @@ router.post("/:driverId/complete/:orderId", async (req, res) => {
             [driverId]
         );
 
+        // Preserve OFFLINE status if the driver was offline.
+        const driverResult = await client.query(
+            `SELECT status
+             FROM drivers
+             WHERE driver_id = $1
+             FOR UPDATE`,
+            [driverId]
+        );
+
+        if (driverResult.rowCount === 0) {
+            throw new Error("Driver not found in PostgreSQL");
+        }
+
+        const currentStatus = driverResult.rows[0].status;
+
+        let newStatus = currentStatus;
+
+        if (currentStatus !== "OFFLINE") {
+            newStatus =
+                Number(activeOrders.rows[0].count) > 0
+                    ? "BUSY"
+                    : "AVAILABLE";
+        }
+
+        // Save the updated driver status in PostgreSQL.
+        await client.query(
+            `UPDATE drivers
+             SET status = $1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE driver_id = $2`,
+            [newStatus, driverId]
+        );
+
         await client.query("COMMIT");
 
-        // Keep the driver BUSY if another active order exists.
-        const newStatus =
-            Number(activeOrders.rows[0].count) > 0
-                ? "BUSY"
-                : "AVAILABLE";
-
+        // Synchronize Redis after PostgreSQL commits.
         await redisClient.set(
             `driver:status:${driverId}`,
             newStatus
