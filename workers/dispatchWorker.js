@@ -60,9 +60,27 @@ async function findNearbyDrivers(lat, lng) {
 // ==========================================
 
 async function releaseDriverReservation(driverId, orderId) {
-    const assignmentKey = `driver:assignment:${driverId}`;
-    const statusKey = `driver:status:${driverId}`;
+    // Release only if this order still owns the reservation.
+    const result = await pool.query(
+        `UPDATE drivers
+         SET status = 'AVAILABLE',
+             reservation_order_id = NULL,
+             reservation_expires_at = NULL,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE driver_id = $1
+         AND status = 'RESERVED'
+         AND reservation_order_id = $2
+         RETURNING driver_id`,
+        [driverId, orderId]
+    );
 
+    // Reservation was not owned by this order.
+    if (result.rowCount === 0) {
+        return false;
+    }
+
+    // Remove the Redis reservation only if it still belongs
+    // to the same order.
     const script = `
         if redis.call("GET", KEYS[1]) == ARGV[1] then
             redis.call("DEL", KEYS[1])
@@ -72,25 +90,19 @@ async function releaseDriverReservation(driverId, orderId) {
         return 0
     `;
 
-    const released = await redisClient.eval(script, {
-        keys: [assignmentKey, statusKey],
+    await redisClient.eval(script, {
+        keys: [
+            `driver:assignment:${driverId}`,
+            `driver:status:${driverId}`
+        ],
         arguments: [orderId]
     });
 
-    // Only release the PostgreSQL status if this order
-    // actually owned the Redis reservation.
-    if (Number(released) === 1) {
-        await pool.query(
-            `UPDATE drivers
-             SET status = 'AVAILABLE',
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE driver_id = $1
-             AND status = 'BUSY'`,
-            [driverId]
-        );
-    }
+    console.log(
+        `Reservation released: ${driverId} for ${orderId}`
+    );
 
-    return released;
+    return true;
 }
 
 
@@ -102,55 +114,64 @@ async function releaseDriverReservation(driverId, orderId) {
 async function reserveDriver(driver, orderId) {
     const driverId = driver.member;
 
-    const statusKey = `driver:status:${driverId}`;
-    const assignmentKey = `driver:assignment:${driverId}`;
-
-    // Check Redis availability first.
-    const status = await redisClient.get(statusKey);
-
-    if (status !== "AVAILABLE") {
-        return false;
-    }
-
-    // Reserve the driver atomically in Redis.
-    const reservation = await redisClient.set(
-        assignmentKey,
-        orderId,
-        {
-            NX: true,
-            EX: RESERVATION_TTL_SECONDS
-        }
+    // PostgreSQL performs the atomic reservation.
+    const result = await pool.query(
+        `UPDATE drivers
+         SET status = 'RESERVED',
+             reservation_order_id = $2,
+             reservation_expires_at =
+                 CURRENT_TIMESTAMP + INTERVAL '5 minutes',
+             updated_at = CURRENT_TIMESTAMP
+         WHERE driver_id = $1
+         AND (
+             status = 'AVAILABLE'
+             OR (
+                 status = 'RESERVED'
+                 AND reservation_expires_at <= CURRENT_TIMESTAMP
+             )
+         )
+         RETURNING driver_id`,
+        [driverId, orderId]
     );
 
-    if (reservation !== "OK") {
+    // Another order already owns this driver.
+    if (result.rowCount === 0) {
         return false;
     }
 
     try {
-        // Update permanent status in PostgreSQL.
-        const result = await pool.query(
-            `UPDATE drivers
-             SET status = 'BUSY',
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE driver_id = $1
-             AND status = 'AVAILABLE'
-             RETURNING driver_id`,
-            [driverId]
+        // Synchronize the temporary reservation in Redis.
+        await redisClient.set(
+            `driver:assignment:${driverId}`,
+            orderId,
+            { EX: RESERVATION_TTL_SECONDS }
         );
 
-        // PostgreSQL did not allow the reservation.
-        if (result.rowCount === 0) {
-            await releaseDriverReservation(driverId, orderId);
-            return false;
-        }
+        await redisClient.set(
+            `driver:status:${driverId}`,
+            "RESERVED"
+        );
 
-        // Synchronize Redis after PostgreSQL succeeds.
-        await redisClient.set(statusKey, "BUSY");
+        console.log(
+            `Driver ${driverId} reserved for ${orderId}`
+        );
 
         return true;
 
     } catch (error) {
-        await releaseDriverReservation(driverId, orderId);
+        // Compensate if Redis synchronization fails.
+        await pool.query(
+            `UPDATE drivers
+             SET status = 'AVAILABLE',
+                 reservation_order_id = NULL,
+                 reservation_expires_at = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE driver_id = $1
+             AND status = 'RESERVED'
+             AND reservation_order_id = $2`,
+            [driverId, orderId]
+        );
+
         throw error;
     }
 }
@@ -161,18 +182,157 @@ async function reserveDriver(driver, orderId) {
 // ==========================================
 
 async function saveDriverAssignment(orderId, driverId) {
+    const client = await pool.connect();
+
+    try {
+        await client.query("BEGIN");
+
+        // Confirm that this order still owns the reservation.
+        const driverResult = await client.query(
+            `UPDATE drivers
+             SET status = 'BUSY',
+                 reservation_order_id = NULL,
+                 reservation_expires_at = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE driver_id = $1
+             AND status = 'RESERVED'
+             AND reservation_order_id = $2
+             AND reservation_expires_at > CURRENT_TIMESTAMP
+             RETURNING driver_id`,
+            [driverId, orderId]
+        );
+
+        if (driverResult.rowCount === 0) {
+            await client.query("ROLLBACK");
+            return false;
+        }
+
+        // Save the permanent order assignment.
+        const orderResult = await client.query(
+            `UPDATE orders
+             SET assigned_driver_id = $1,
+                 dispatch_status = 'ASSIGNED'
+             WHERE order_id = $2
+             AND assigned_driver_id IS NULL
+             RETURNING order_id`,
+            [driverId, orderId]
+        );
+
+        if (orderResult.rowCount === 0) {
+            await client.query("ROLLBACK");
+            return false;
+        }
+
+        // Both PostgreSQL updates succeed together.
+        await client.query("COMMIT");
+
+        // Remove the temporary Redis reservation only
+        // if it still belongs to this order.
+        const script = `
+            if redis.call("GET", KEYS[1]) == ARGV[1] then
+                redis.call("DEL", KEYS[1])
+                return 1
+            end
+            return 0
+        `;
+
+        await redisClient.eval(script, {
+            keys: [`driver:assignment:${driverId}`],
+            arguments: [orderId]
+        });
+
+        // Synchronize the permanent driver status.
+        await redisClient.set(
+            `driver:status:${driverId}`,
+            "BUSY"
+        );
+
+        return true;
+
+    } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+
+    } finally {
+        client.release();
+    }
+}
+
+async function cleanupExpiredReservations() {
+    console.log("Checking for expired driver reservations...");
+
     const result = await pool.query(
-        `UPDATE orders
-         SET assigned_driver_id = $1,
-             dispatch_status = 'ASSIGNED'
-         WHERE order_id = $2
-         AND assigned_driver_id IS NULL
-         RETURNING order_id`,
-        [driverId, orderId]
+        `WITH expired AS (
+            SELECT driver_id, reservation_order_id
+            FROM drivers
+            WHERE status = 'RESERVED'
+            AND reservation_expires_at <= CURRENT_TIMESTAMP
+            FOR UPDATE SKIP LOCKED
+        ),
+        released AS (
+            UPDATE drivers AS d
+            SET status = 'AVAILABLE',
+                reservation_order_id = NULL,
+                reservation_expires_at = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            FROM expired AS e
+            WHERE d.driver_id = e.driver_id
+            AND d.status = 'RESERVED'
+            AND d.reservation_order_id = e.reservation_order_id
+            RETURNING d.driver_id, e.reservation_order_id
+        )
+        SELECT driver_id, reservation_order_id
+        FROM released`
     );
 
-    return result.rowCount > 0;
+    for (const row of result.rows) {
+        const driverId = row.driver_id;
+        const orderId = row.reservation_order_id;
+
+        // Delete only the Redis reservation owned by this order.
+        const script = `
+            if redis.call("GET", KEYS[1]) == ARGV[1] then
+                redis.call("DEL", KEYS[1])
+                redis.call("SET", KEYS[2], "AVAILABLE")
+                return 1
+            end
+            return 0
+        `;
+
+        await redisClient.eval(script, {
+            keys: [
+                `driver:assignment:${driverId}`,
+                `driver:status:${driverId}`
+            ],
+            arguments: [orderId]
+        });
+
+        console.log(
+            `Expired reservation processed: ${driverId}`
+        );
+    }
+
+    console.log(
+        `Expired reservations cleaned: ${result.rowCount}`
+    );
 }
+
+function startReservationCleanup() {
+    console.log("Automatic reservation cleanup started.");
+
+    setInterval(async () => {
+        try {
+            await cleanupExpiredReservations();
+
+        } catch (error) {
+            console.error(
+                "Reservation cleanup failed:",
+                error.message
+            );
+        }
+    }, 30000); // Check every 30 seconds
+}
+
 // Restore driver statuses from PostgreSQL after Redis restart
 
 async function restoreDriverStatuses() {
@@ -350,7 +510,13 @@ async function startDispatchWorker() {
         await connectRedis();
         await connectRabbitMQ();
 
+        // Release reservations that expired while the worker was offline.
+        await cleanupExpiredReservations();
+
+        // Restore permanent driver statuses from PostgreSQL.
         await restoreDriverStatuses();
+
+        startReservationCleanup();
         const channel = getChannel();
 
         await channel.prefetch(1);
