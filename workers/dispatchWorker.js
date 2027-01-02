@@ -114,7 +114,7 @@ async function releaseDriverReservation(driverId, orderId) {
 async function reserveDriver(driver, orderId) {
     const driverId = driver.member;
 
-    // PostgreSQL performs the atomic reservation.
+    // PostgreSQL is the source of truth for reservation ownership.
     const result = await pool.query(
         `UPDATE drivers
          SET status = 'RESERVED',
@@ -125,6 +125,12 @@ async function reserveDriver(driver, orderId) {
          WHERE driver_id = $1
          AND (
              status = 'AVAILABLE'
+
+             OR (
+                 status = 'RESERVED'
+                 AND reservation_order_id = $2
+             )
+
              OR (
                  status = 'RESERVED'
                  AND reservation_expires_at <= CURRENT_TIMESTAMP
@@ -134,13 +140,12 @@ async function reserveDriver(driver, orderId) {
         [driverId, orderId]
     );
 
-    // Another order already owns this driver.
     if (result.rowCount === 0) {
         return false;
     }
 
     try {
-        // Synchronize the temporary reservation in Redis.
+        // Synchronize Redis with the PostgreSQL reservation.
         await redisClient.set(
             `driver:assignment:${driverId}`,
             orderId,
@@ -159,17 +164,11 @@ async function reserveDriver(driver, orderId) {
         return true;
 
     } catch (error) {
-        // Compensate if Redis synchronization fails.
-        await pool.query(
-            `UPDATE drivers
-             SET status = 'AVAILABLE',
-                 reservation_order_id = NULL,
-                 reservation_expires_at = NULL,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE driver_id = $1
-             AND status = 'RESERVED'
-             AND reservation_order_id = $2`,
-            [driverId, orderId]
+        // Do not release the PostgreSQL reservation here.
+        // It may be needed when RabbitMQ redelivers this order.
+        console.error(
+            "Redis reservation synchronization failed:",
+            error.message
         );
 
         throw error;
@@ -183,11 +182,11 @@ async function reserveDriver(driver, orderId) {
 
 async function saveDriverAssignment(orderId, driverId) {
     const client = await pool.connect();
+    let committed = false;
 
     try {
         await client.query("BEGIN");
 
-        // Confirm that this order still owns the reservation.
         const driverResult = await client.query(
             `UPDATE drivers
              SET status = 'BUSY',
@@ -207,7 +206,6 @@ async function saveDriverAssignment(orderId, driverId) {
             return false;
         }
 
-        // Save the permanent order assignment.
         const orderResult = await client.query(
             `UPDATE orders
              SET assigned_driver_id = $1,
@@ -223,11 +221,22 @@ async function saveDriverAssignment(orderId, driverId) {
             return false;
         }
 
-        // Both PostgreSQL updates succeed together.
         await client.query("COMMIT");
+        committed = true;
 
-        // Remove the temporary Redis reservation only
-        // if it still belongs to this order.
+    } catch (error) {
+        if (!committed) {
+            await client.query("ROLLBACK");
+        }
+
+        throw error;
+
+    } finally {
+        client.release();
+    }
+
+    // Redis synchronization happens after PostgreSQL commits.
+    try {
         const script = `
             if redis.call("GET", KEYS[1]) == ARGV[1] then
                 redis.call("DEL", KEYS[1])
@@ -241,21 +250,19 @@ async function saveDriverAssignment(orderId, driverId) {
             arguments: [orderId]
         });
 
-        // Synchronize the permanent driver status.
         await redisClient.set(
             `driver:status:${driverId}`,
             "BUSY"
         );
 
-        return true;
-
     } catch (error) {
-        await client.query("ROLLBACK");
-        throw error;
-
-    } finally {
-        client.release();
+        console.error(
+            "PostgreSQL assignment committed, but Redis sync failed:",
+            error.message
+        );
     }
+
+    return true;
 }
 
 async function cleanupExpiredReservations() {
